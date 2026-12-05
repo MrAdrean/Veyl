@@ -1,0 +1,35 @@
+services:
+  veyl:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: veyl:latest
+    container_name: veyl
+    restart: unless-stopped
+    ports:
+      - "${VEYL_PORT:-8080}:8080"
+    environment:
+      VEYL_MASTER_KEY: "${VEYL_MASTER_KEY:?VEYL_MASTER_KEY is required (generate with: openssl rand -hex 32)}"
+      VEYL_PORT: "8080"
+      VEYL_DB_PATH: "/data/veyl.db"
+      VEYL_ADMIN_KEY: "${VEYL_ADMIN_KEY:-}"
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID:-}"
+    volumes:
+      - veyl_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  veyl_data:

@@ -1,0 +1,18 @@
+# Compiled binaries
+/veyl
+/bin/
+*.exe
+
+# SQLite databases & WAL artifacts
+*.db
+*.db-wal
+*.db-shm
+
+# Environment files
+.env
+.env.local
+
+# Frontend (Phase 2)
+web/node_modules/
+web/dist/*
+!web/dist/.gitkeep
