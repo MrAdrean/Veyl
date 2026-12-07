@@ -89,6 +89,76 @@ type Stats struct {
 	DeniedCount    int `json:"denied_count"`
 }
 
+// DLPRule represents a built-in or user-defined Outbound DLP detector stored in SQLite.
+type DLPRule struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Label     string    `json:"label"`
+	RuleType  string    `json:"rule_type"` // "regex", "canary", "luhn_card"
+	Pattern   string    `json:"pattern"`
+	Action    string    `json:"action"` // "block" or "require_approval"
+	Enabled   bool      `json:"enabled"`
+	Builtin   bool      `json:"builtin"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// BuiltinDLPRules returns the default set of built-in outbound DLP detectors.
+func BuiltinDLPRules() []DLPRule {
+	return []DLPRule{
+		{
+			ID:       "builtin-openai-key",
+			Name:     "openai_key",
+			Label:    "OpenAI API Key",
+			RuleType: "regex",
+			Pattern:  `\bsk-(?:proj-|svcacct-|admin-)?[a-zA-Z0-9_-]{20,}`,
+			Action:   "block",
+			Enabled:  true,
+			Builtin:  true,
+		},
+		{
+			ID:       "builtin-github-token",
+			Name:     "github_token",
+			Label:    "GitHub Personal Access Token",
+			RuleType: "regex",
+			Pattern:  `\bghp_[a-zA-Z0-9]{36}\b`,
+			Action:   "block",
+			Enabled:  true,
+			Builtin:  true,
+		},
+		{
+			ID:       "builtin-aws-access-key",
+			Name:     "aws_access_key",
+			Label:    "AWS Access Key ID",
+			RuleType: "regex",
+			Pattern:  `\bAKIA[0-9A-Z]{16}\b`,
+			Action:   "block",
+			Enabled:  true,
+			Builtin:  true,
+		},
+		{
+			ID:       "builtin-stripe-key",
+			Name:     "stripe_key",
+			Label:    "Stripe Live / Restricted Key",
+			RuleType: "regex",
+			Pattern:  `\b(?:sk|rk)_live_[0-9a-zA-Z]{16,}\b`,
+			Action:   "block",
+			Enabled:  true,
+			Builtin:  true,
+		},
+		{
+			ID:       "builtin-credit-card",
+			Name:     "credit_card",
+			Label:    "Credit Card Number (Luhn)",
+			RuleType: "luhn_card",
+			Pattern:  `\b(?:\d[ -]?){12,18}\d\b`,
+			Action:   "block",
+			Enabled:  true,
+			Builtin:  true,
+		},
+	}
+}
+
 // Open initializes a pure-Go SQLite database at path with WAL mode and schema migration.
 func Open(path string) (*Store, error) {
 	sqldb, err := sql.Open("sqlite", path)
@@ -118,7 +188,13 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
 
-	return &Store{db: sqldb}, nil
+	store := &Store{db: sqldb}
+	if err := store.seedBuiltinDLPRules(context.Background()); err != nil {
+		_ = sqldb.Close()
+		return nil, fmt.Errorf("seed builtin dlp rules: %w", err)
+	}
+
+	return store, nil
 }
 
 // Close closes the underlying SQLite database handle.
@@ -490,6 +566,116 @@ func (s *Store) GetStats(ctx context.Context) (*Stats, error) {
 		return nil, err
 	}
 	return &st, nil
+}
+
+// --- DLP Rules ---
+
+func (s *Store) seedBuiltinDLPRules(ctx context.Context) error {
+	now := time.Now().UTC()
+	for _, r := range BuiltinDLPRules() {
+		_, err := s.db.ExecContext(ctx, `
+			INSERT OR IGNORE INTO dlp_rules (id, name, label, rule_type, pattern, action, enabled, builtin, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			r.ID, r.Name, r.Label, r.RuleType, r.Pattern, r.Action,
+			boolToInt(r.Enabled), boolToInt(r.Builtin), now, now,
+		)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) ListDLPRules(ctx context.Context) ([]DLPRule, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, label, rule_type, pattern, action, enabled, builtin, created_at, updated_at
+		FROM dlp_rules
+		ORDER BY builtin DESC, created_at ASC, name ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("list dlp rules: %w", err)
+	}
+	defer rows.Close()
+
+	rules := make([]DLPRule, 0)
+	for rows.Next() {
+		var r DLPRule
+		var enabled, builtin int
+		if err := rows.Scan(
+			&r.ID, &r.Name, &r.Label, &r.RuleType, &r.Pattern, &r.Action,
+			&enabled, &builtin, &r.CreatedAt, &r.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan dlp rule: %w", err)
+		}
+		r.Enabled = enabled != 0
+		r.Builtin = builtin != 0
+		rules = append(rules, r)
+	}
+	return rules, rows.Err()
+}
+
+func (s *Store) GetDLPRuleByID(ctx context.Context, id string) (*DLPRule, error) {
+	var r DLPRule
+	var enabled, builtin int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, name, label, rule_type, pattern, action, enabled, builtin, created_at, updated_at
+		FROM dlp_rules
+		WHERE id = ?`, id).Scan(
+		&r.ID, &r.Name, &r.Label, &r.RuleType, &r.Pattern, &r.Action,
+		&enabled, &builtin, &r.CreatedAt, &r.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get dlp rule by id: %w", err)
+	}
+	r.Enabled = enabled != 0
+	r.Builtin = builtin != 0
+	return &r, nil
+}
+
+func (s *Store) CreateDLPRule(ctx context.Context, rule *DLPRule) error {
+	now := time.Now().UTC()
+	rule.CreatedAt = now
+	rule.UpdatedAt = now
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO dlp_rules (id, name, label, rule_type, pattern, action, enabled, builtin, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rule.ID, rule.Name, rule.Label, rule.RuleType, rule.Pattern, rule.Action,
+		boolToInt(rule.Enabled), boolToInt(rule.Builtin), rule.CreatedAt, rule.UpdatedAt,
+	)
+	return mapSQLiteErr(err)
+}
+
+func (s *Store) UpdateDLPRule(ctx context.Context, rule *DLPRule) error {
+	rule.UpdatedAt = time.Now().UTC()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE dlp_rules
+		SET name = ?, label = ?, rule_type = ?, pattern = ?, action = ?, enabled = ?, updated_at = ?
+		WHERE id = ?`,
+		rule.Name, rule.Label, rule.RuleType, rule.Pattern, rule.Action,
+		boolToInt(rule.Enabled), rule.UpdatedAt, rule.ID,
+	)
+	if err != nil {
+		return mapSQLiteErr(err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteDLPRule(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM dlp_rules WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete dlp rule: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func boolToInt(b bool) int {

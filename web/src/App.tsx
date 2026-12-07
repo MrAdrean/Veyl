@@ -4,15 +4,17 @@ import { api, getStoredAdminKey, setStoredAdminKey, UnauthorizedError } from './
 import { AdminKeyModal } from './components/AdminKeyModal';
 import { AgentsPanel } from './components/AgentsPanel';
 import { AuditLogsPanel } from './components/AuditLogsPanel';
+import { DLPPanel } from './components/DLPPanel';
 import { SecretsPanel } from './components/SecretsPanel';
-import type { Agent, Secret, Stats } from './types';
+import type { Agent, DLPRule, Secret, Stats } from './types';
 
-type Tab = 'secrets' | 'agents' | 'logs';
+type Tab = 'secrets' | 'agents' | 'dlp' | 'logs';
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('secrets');
   const [secrets, setSecrets] = useState<Secret[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
+  const [dlpRules, setDLPRules] = useState<DLPRule[]>([]);
   const [stats, setStats] = useState<Stats | null>(null);
   const [needsAuth, setNeedsAuth] = useState(false);
   const [authError, setAuthError] = useState<string | undefined>(undefined);
@@ -20,13 +22,15 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [secList, agList, st] = await Promise.all([
+      const [secList, agList, dlpList, st] = await Promise.all([
         api.listSecrets(),
         api.listAgents(),
+        api.listDLPRules(),
         api.getStats(),
       ]);
       setSecrets(secList);
       setAgents(agList);
+      setDLPRules(dlpList);
       setStats(st);
       setNeedsAuth(false);
       setAuthError(undefined);
@@ -61,9 +65,12 @@ export default function App() {
     setNeedsAuth(true);
   }, []);
 
+  const activeDLPCount = dlpRules.filter((r) => r.enabled).length;
+
   const navItems: { id: Tab; label: string; count?: number }[] = [
     { id: 'secrets', label: 'Secrets', count: stats?.total_secrets },
     { id: 'agents', label: 'Agents', count: stats?.total_agents },
+    { id: 'dlp', label: 'DLP', count: activeDLPCount },
     { id: 'logs', label: 'Logs', count: stats?.total_requests },
   ];
 
@@ -147,6 +154,13 @@ export default function App() {
             <AgentsPanel
               agents={agents}
               secrets={secrets}
+              onChanged={refreshAll}
+              onUnauthorized={handleUnauthorized}
+            />
+          )}
+          {tab === 'dlp' && (
+            <DLPPanel
+              rules={dlpRules}
               onChanged={refreshAll}
               onUnauthorized={handleUnauthorized}
             />

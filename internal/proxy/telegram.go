@@ -26,13 +26,14 @@ const (
 // TelegramApprover implements Approver using the Telegram Bot API with inline
 // Approve/Deny keyboard callbacks and Go channels bounded by context.WithTimeout.
 type TelegramApprover struct {
-	botToken    string
-	chatID      string
-	baseURL     string
-	timeout     time.Duration
-	pollTimeout int
-	client      *http.Client
-	pollClient  *http.Client
+	botToken      string
+	chatID        string
+	allowedUserID string
+	baseURL       string
+	timeout       time.Duration
+	pollTimeout   int
+	client        *http.Client
+	pollClient    *http.Client
 
 	mu      sync.Mutex
 	pending map[string]*pendingApproval
@@ -73,6 +74,17 @@ func WithPollTimeoutSeconds(sec int) TelegramOption {
 	}
 }
 
+// WithAllowedUserID sets the numeric Telegram user ID authorized to click Approve/Deny.
+// If unset, it defaults to chatID (which matches the user ID in 1-on-1 private chats and
+// fails closed in group chats where chatID is negative).
+func WithAllowedUserID(userID string) TelegramOption {
+	return func(t *TelegramApprover) {
+		if trimmed := strings.TrimSpace(userID); trimmed != "" {
+			t.allowedUserID = trimmed
+		}
+	}
+}
+
 // NewTelegramApprover creates a Telegram-backed human-in-the-loop Approver.
 func NewTelegramApprover(botToken, chatID string, opts ...TelegramOption) (*TelegramApprover, error) {
 	botToken = strings.TrimSpace(botToken)
@@ -82,14 +94,15 @@ func NewTelegramApprover(botToken, chatID string, opts ...TelegramOption) (*Tele
 	}
 
 	t := &TelegramApprover{
-		botToken:    botToken,
-		chatID:      chatID,
-		baseURL:     defaultTelegramBaseURL,
-		timeout:     defaultApprovalTimeout,
-		pollTimeout: defaultPollTimeoutSec,
-		client:      &http.Client{Timeout: 10 * time.Second},
-		pollClient:  &http.Client{Timeout: 35 * time.Second},
-		pending:     make(map[string]*pendingApproval),
+		botToken:      botToken,
+		chatID:        chatID,
+		allowedUserID: chatID,
+		baseURL:       defaultTelegramBaseURL,
+		timeout:       defaultApprovalTimeout,
+		pollTimeout:   defaultPollTimeoutSec,
+		client:        &http.Client{Timeout: 10 * time.Second},
+		pollClient:    &http.Client{Timeout: 35 * time.Second},
+		pending:       make(map[string]*pendingApproval),
 	}
 	for _, opt := range opts {
 		opt(t)
@@ -174,6 +187,9 @@ func formatApprovalSummary(req ApprovalRequest, timeout time.Duration) string {
 	if req.Reason != "" {
 		b.WriteString(fmt.Sprintf("<b>Trigger:</b> %s\n", html.EscapeString(req.Reason)))
 	}
+	if strings.TrimSpace(req.PayloadPreview) != "" {
+		b.WriteString(fmt.Sprintf("<b>Payload Preview:</b>\n<pre>%s</pre>\n", html.EscapeString(req.PayloadPreview)))
+	}
 	b.WriteString(fmt.Sprintf("<b>Expires in:</b> %ds", int(timeout.Seconds())))
 	return b.String()
 }
@@ -214,8 +230,13 @@ type tgUpdate struct {
 	CallbackQuery *tgCallbackQuery `json:"callback_query,omitempty"`
 }
 
+type tgUser struct {
+	ID int64 `json:"id"`
+}
+
 type tgCallbackQuery struct {
 	ID      string     `json:"id"`
+	From    *tgUser    `json:"from,omitempty"`
 	Data    string     `json:"data"`
 	Message *tgMessage `json:"message,omitempty"`
 }
@@ -338,9 +359,16 @@ func (t *TelegramApprover) pollOnce(ctx context.Context) error {
 }
 
 func (t *TelegramApprover) handleCallback(cb *tgCallbackQuery) {
-	// Strict chat authorization check: only accept callbacks from the configured TELEGRAM_CHAT_ID.
+	// Strict chat and approver identity check:
+	// 1. Callback must originate from the configured TELEGRAM_CHAT_ID.
+	// 2. Callback sender (cb.From.ID) must match the configured allowed user ID
+	//    so other members in a group chat cannot tap Approve.
 	if cb.Message == nil || strconv.FormatInt(cb.Message.Chat.ID, 10) != t.chatID {
 		go t.answerCallback(cb.ID, "Unauthorized chat")
+		return
+	}
+	if cb.From == nil || strconv.FormatInt(cb.From.ID, 10) != t.allowedUserID {
+		go t.answerCallback(cb.ID, "Unauthorized approver")
 		return
 	}
 

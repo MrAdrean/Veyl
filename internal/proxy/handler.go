@@ -1,10 +1,13 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -17,17 +20,20 @@ import (
 	"github.com/veyl/veyl/internal/db"
 )
 
+const maxInspectBodyBytes = 1 << 20 // 1 MiB cap for request body inspection (prevents OOM)
+
 var validServiceSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
 // ApprovalRequest carries sanitized request metadata to a human-in-the-loop approver (Phase 3 Telegram).
 type ApprovalRequest struct {
-	AgentID     string
-	AgentName   string
-	ServiceName string
-	Method      string
-	Path        string
-	ClientIP    string
-	Reason      string
+	AgentID        string
+	AgentName      string
+	ServiceName    string
+	Method         string
+	Path           string
+	ClientIP       string
+	Reason         string
+	PayloadPreview string
 }
 
 // Approver pauses a request until a human approves or denies it (or ctx expires).
@@ -37,17 +43,19 @@ type Approver interface {
 
 // Handler is the Zero-Trust ReverseProxy HTTP handler serving /proxy/{service}/*.
 type Handler struct {
-	store     *db.Store
-	vault     *crypto.Vault
-	evaluator *Evaluator
-	approver  Approver
-	transport http.RoundTripper
+	store      *db.Store
+	vault      *crypto.Vault
+	evaluator  *Evaluator
+	approver   Approver
+	dlpScanner *DLPScanner
+	transport  http.RoundTripper
 }
 
 // NewHandler constructs a proxy Handler with hardened HTTP transport defaults.
 func NewHandler(store *db.Store, vault *crypto.Vault, evaluator *Evaluator, approver Approver) *Handler {
 	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+		// Explicitly disable HTTP(S)_PROXY env vars so credential-bearing upstream traffic cannot be hijacked.
+		Proxy: nil,
 		DialContext: (&net.Dialer{
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
@@ -61,17 +69,23 @@ func NewHandler(store *db.Store, vault *crypto.Vault, evaluator *Evaluator, appr
 	}
 
 	return &Handler{
-		store:     store,
-		vault:     vault,
-		evaluator: evaluator,
-		approver:  approver,
-		transport: transport,
+		store:      store,
+		vault:      vault,
+		evaluator:  evaluator,
+		approver:   approver,
+		dlpScanner: NewDLPScanner(store),
+		transport:  transport,
 	}
 }
 
 // SetApprover attaches or replaces the human-in-the-loop Approver.
 func (h *Handler) SetApprover(a Approver) {
 	h.approver = a
+}
+
+// SetDLPScanner attaches or replaces the Outbound DLP scanner.
+func (h *Handler) SetDLPScanner(s *DLPScanner) {
+	h.dlpScanner = s
 }
 
 // ServeHTTP handles requests routed to /proxy/{service}/*.
@@ -171,6 +185,111 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	requiresApproval := evalRes.RequiresApproval
+	approvalReason := evalRes.Reason
+
+	// 2b. Request Body Inspection (Outbound DLP + JSON Payload Rules) for POST/PUT/PATCH.
+	var bodyBytes []byte
+	isJSON := isJSONContentType(r.Header.Get("Content-Type"))
+	dlpActive := h.dlpScanner != nil && h.dlpScanner.HasEnabledRules()
+
+	if isBodyInspectMethod(r.Method) && (isJSON || dlpActive) && r.Body != nil {
+		limited := io.LimitReader(r.Body, maxInspectBodyBytes+1)
+		readBytes, readErr := io.ReadAll(limited)
+		_ = r.Body.Close()
+		if readErr != nil {
+			h.recordAudit(r.Context(), &db.AuditLog{
+				AgentID:     agent.ID,
+				AgentName:   agent.Name,
+				ServiceName: service,
+				Method:      r.Method,
+				Path:        auditPath,
+				StatusCode:  http.StatusBadRequest,
+				Decision:    DecisionDenyPolicy,
+				Reason:      "failed to read request body for inspection",
+				LatencyMs:   time.Since(start).Milliseconds(),
+				ClientIP:    clientIP,
+			})
+			writeProxyJSONError(w, http.StatusBadRequest, "failed to read request body")
+			return
+		}
+		if len(readBytes) > maxInspectBodyBytes {
+			h.recordAudit(r.Context(), &db.AuditLog{
+				AgentID:     agent.ID,
+				AgentName:   agent.Name,
+				ServiceName: service,
+				Method:      r.Method,
+				Path:        auditPath,
+				StatusCode:  http.StatusRequestEntityTooLarge,
+				Decision:    DecisionDenyPolicy,
+				Reason:      "request body exceeds 1MB inspection limit",
+				LatencyMs:   time.Since(start).Milliseconds(),
+				ClientIP:    clientIP,
+			})
+			writeProxyJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum inspection size")
+			return
+		}
+		bodyBytes = readBytes
+		// Restore request body so the upstream server receives the intact payload.
+		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		r.ContentLength = int64(len(bodyBytes))
+		r.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(bodyBytes)), nil
+		}
+
+		// Outbound DLP scan (all POST/PUT/PATCH bodies).
+		if dlpActive && len(bodyBytes) > 0 {
+			dlpRes := h.dlpScanner.Scan(bodyBytes)
+			if dlpRes.Matched {
+				if dlpRes.Action == PayloadActionBlock {
+					h.recordAudit(r.Context(), &db.AuditLog{
+						AgentID:     agent.ID,
+						AgentName:   agent.Name,
+						ServiceName: service,
+						Method:      r.Method,
+						Path:        auditPath,
+						StatusCode:  http.StatusForbidden,
+						Decision:    DecisionDenyDLP,
+						Reason:      dlpRes.Reason,
+						LatencyMs:   time.Since(start).Milliseconds(),
+						ClientIP:    clientIP,
+					})
+					writeProxyJSONError(w, http.StatusForbidden, dlpRes.Reason)
+					return
+				}
+				if dlpRes.Action == PayloadActionRequireApproval {
+					requiresApproval = true
+					approvalReason = appendReason(approvalReason, dlpRes.Reason)
+				}
+			}
+		}
+
+		// JSON Field-Level Payload Rules (only when Content-Type contains application/json).
+		if isJSON {
+			payloadRes := EvaluatePayload(policy, service, r.Method, subPath, bodyBytes)
+			if !payloadRes.Allowed {
+				h.recordAudit(r.Context(), &db.AuditLog{
+					AgentID:     agent.ID,
+					AgentName:   agent.Name,
+					ServiceName: service,
+					Method:      r.Method,
+					Path:        auditPath,
+					StatusCode:  http.StatusForbidden,
+					Decision:    payloadRes.Decision,
+					Reason:      payloadRes.Reason,
+					LatencyMs:   time.Since(start).Milliseconds(),
+					ClientIP:    clientIP,
+				})
+				writeProxyJSONError(w, http.StatusForbidden, payloadRes.Reason)
+				return
+			}
+			if payloadRes.RequiresApproval {
+				requiresApproval = true
+				approvalReason = appendReason(approvalReason, payloadRes.Reason)
+			}
+		}
+	}
+
 	// 3. Resolve upstream secret metadata from SQLite.
 	secret, err := h.store.GetSecretByService(r.Context(), service)
 	if err != nil {
@@ -217,7 +336,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 4. Optional Human-in-the-Loop approval gate (fail-closed when required and unconfigured).
-	if evalRes.RequiresApproval {
+	if requiresApproval {
 		if h.approver == nil {
 			reason := "request requires human approval, but no approver is configured"
 			h.recordAudit(r.Context(), &db.AuditLog{
@@ -236,14 +355,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		var payloadPreview string
+		if isJSON && len(bodyBytes) > 0 {
+			payloadPreview = SanitizePayloadPreviewWithDLP(bodyBytes, policy.PreviewFields, h.dlpScanner)
+		}
+
 		approved, err := h.approver.RequestApproval(r.Context(), ApprovalRequest{
-			AgentID:     agent.ID,
-			AgentName:   agent.Name,
-			ServiceName: service,
-			Method:      r.Method,
-			Path:        auditPath,
-			ClientIP:    clientIP,
-			Reason:      evalRes.Reason,
+			AgentID:        agent.ID,
+			AgentName:      agent.Name,
+			ServiceName:    service,
+			Method:         r.Method,
+			Path:           auditPath,
+			ClientIP:       clientIP,
+			Reason:         approvalReason,
+			PayloadPreview: payloadPreview,
 		})
 		if err != nil || !approved {
 			status := http.StatusForbidden
@@ -271,6 +396,109 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeProxyJSONError(w, status, reason)
 			return
 		}
+
+		// TOCTOU defense: re-fetch the agent and re-evaluate policy AFTER approval returns
+		// so disabling the agent, rotating/deleting its token, or tightening its policy during
+		// the 60s approval window aborts before decrypting any upstream credential.
+		freshAgent, fetchErr := h.store.GetAgentByTokenHash(r.Context(), tokenHash)
+		if fetchErr != nil {
+			reason := "agent revoked or deleted during approval window"
+			if !errors.Is(fetchErr, db.ErrNotFound) {
+				reason = "failed to re-verify agent after approval"
+			}
+			h.recordAudit(r.Context(), &db.AuditLog{
+				AgentID:     agent.ID,
+				AgentName:   agent.Name,
+				ServiceName: service,
+				Method:      r.Method,
+				Path:        auditPath,
+				StatusCode:  http.StatusForbidden,
+				Decision:    DecisionDenyPolicy,
+				Reason:      reason,
+				LatencyMs:   time.Since(start).Milliseconds(),
+				ClientIP:    clientIP,
+			})
+			writeProxyJSONError(w, http.StatusForbidden, reason)
+			return
+		}
+
+		freshPolicy, parseErr := ParsePolicy(freshAgent.PolicyJSON)
+		if parseErr != nil {
+			reason := "corrupt agent policy configuration after approval"
+			h.recordAudit(r.Context(), &db.AuditLog{
+				AgentID:     freshAgent.ID,
+				AgentName:   freshAgent.Name,
+				ServiceName: service,
+				Method:      r.Method,
+				Path:        auditPath,
+				StatusCode:  http.StatusForbidden,
+				Decision:    DecisionDenyPolicy,
+				Reason:      reason,
+				LatencyMs:   time.Since(start).Milliseconds(),
+				ClientIP:    clientIP,
+			})
+			writeProxyJSONError(w, http.StatusForbidden, reason)
+			return
+		}
+
+		if recheck := EvaluatePolicyOnly(freshAgent.Enabled, freshPolicy, service, r.Method, subPath); !recheck.Allowed {
+			reason := "policy revoked during approval window: " + recheck.Reason
+			h.recordAudit(r.Context(), &db.AuditLog{
+				AgentID:     freshAgent.ID,
+				AgentName:   freshAgent.Name,
+				ServiceName: service,
+				Method:      r.Method,
+				Path:        auditPath,
+				StatusCode:  http.StatusForbidden,
+				Decision:    DecisionDenyPolicy,
+				Reason:      reason,
+				LatencyMs:   time.Since(start).Milliseconds(),
+				ClientIP:    clientIP,
+			})
+			writeProxyJSONError(w, http.StatusForbidden, reason)
+			return
+		}
+
+		if isBodyInspectMethod(r.Method) && isJSON {
+			if payloadRecheck := EvaluatePayload(freshPolicy, service, r.Method, subPath, bodyBytes); !payloadRecheck.Allowed {
+				reason := "payload policy revoked during approval window: " + payloadRecheck.Reason
+				h.recordAudit(r.Context(), &db.AuditLog{
+					AgentID:     freshAgent.ID,
+					AgentName:   freshAgent.Name,
+					ServiceName: service,
+					Method:      r.Method,
+					Path:        auditPath,
+					StatusCode:  http.StatusForbidden,
+					Decision:    payloadRecheck.Decision,
+					Reason:      reason,
+					LatencyMs:   time.Since(start).Milliseconds(),
+					ClientIP:    clientIP,
+				})
+				writeProxyJSONError(w, http.StatusForbidden, reason)
+				return
+			}
+		}
+
+		if h.dlpScanner != nil && len(bodyBytes) > 0 {
+			if dlpRecheck := h.dlpScanner.Scan(bodyBytes); dlpRecheck.Matched && dlpRecheck.Action == PayloadActionBlock {
+				h.recordAudit(r.Context(), &db.AuditLog{
+					AgentID:     freshAgent.ID,
+					AgentName:   freshAgent.Name,
+					ServiceName: service,
+					Method:      r.Method,
+					Path:        auditPath,
+					StatusCode:  http.StatusForbidden,
+					Decision:    DecisionDenyDLP,
+					Reason:      dlpRecheck.Reason,
+					LatencyMs:   time.Since(start).Milliseconds(),
+					ClientIP:    clientIP,
+				})
+				writeProxyJSONError(w, http.StatusForbidden, dlpRecheck.Reason)
+				return
+			}
+		}
+
+		agent = freshAgent
 	}
 
 	// 5. Decrypt real upstream API key in memory ONLY at the moment of forwarding.
@@ -356,7 +584,9 @@ func (h *Handler) recordAudit(ctx context.Context, entry *db.AuditLog) {
 	// contexts don't silently drop security audit entries.
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
-	_ = h.store.InsertAuditLog(writeCtx, entry)
+	if err := h.store.InsertAuditLog(writeCtx, entry); err != nil {
+		log.Printf("veyl audit log persistence failed (service=%s decision=%s): %v", entry.ServiceName, entry.Decision, err)
+	}
 }
 
 // parseProxyPath extracts the service slug and remaining upstream path from /proxy/{service}[/...].
@@ -412,6 +642,29 @@ func writeProxyJSONError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+func isBodyInspectMethod(method string) bool {
+	switch strings.ToUpper(method) {
+	case http.MethodPost, http.MethodPut, http.MethodPatch:
+		return true
+	default:
+		return false
+	}
+}
+
+func isJSONContentType(contentType string) bool {
+	return strings.Contains(strings.ToLower(contentType), "application/json")
+}
+
+func appendReason(existing, next string) string {
+	if existing == "" {
+		return next
+	}
+	if next == "" || strings.Contains(existing, next) {
+		return existing
+	}
+	return existing + "; " + next
 }
 
 type statusRecorder struct {

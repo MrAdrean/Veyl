@@ -30,6 +30,27 @@ export interface ApprovalRule {
   path_regex?: string;
 }
 
+export type PayloadOperator =
+  | 'eq'
+  | 'neq'
+  | 'gt'
+  | 'lt'
+  | 'contains'
+  | 'not_ends_with'
+  | 'regex';
+
+export type RuleAction = 'block' | 'require_approval';
+
+export interface PayloadRule {
+  service?: string;
+  method: string;
+  path_pattern: string;
+  json_path: string;
+  operator: PayloadOperator;
+  value: string;
+  action: RuleAction;
+}
+
 export interface Policy {
   allowed_services: string[];
   allowed_methods: string[];
@@ -37,6 +58,8 @@ export interface Policy {
   rate_limit_per_minute: number;
   rate_limit_burst: number;
   approval_rules?: ApprovalRule[];
+  payload_rules?: PayloadRule[];
+  preview_fields?: string[];
 }
 
 export interface Agent {
@@ -79,6 +102,7 @@ export type AuditDecision =
   | 'ALLOW'
   | 'DENY_AUTH'
   | 'DENY_POLICY'
+  | 'DENY_DLP'
   | 'DENY_RATE_LIMIT'
   | 'DENY_APPROVAL'
   | 'NOT_FOUND'
@@ -107,4 +131,37 @@ export interface Stats {
   total_requests: number;
   allowed_count: number;
   denied_count: number;
+}
+
+export type DLPRuleType = 'regex' | 'canary' | 'luhn_card';
+
+export interface DLPRule {
+  id: string;
+  name: string;
+  label: string;
+  rule_type: DLPRuleType;
+  pattern: string;
+  action: RuleAction;
+  enabled: boolean;
+  builtin: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateDLPRuleInput {
+  name: string;
+  label: string;
+  rule_type: 'regex' | 'canary';
+  pattern: string;
+  action: RuleAction;
+  enabled: boolean;
+}
+
+export interface UpdateDLPRuleInput {
+  name?: string;
+  label?: string;
+  rule_type?: 'regex' | 'canary';
+  pattern?: string;
+  action?: RuleAction;
+  enabled?: boolean;
 }

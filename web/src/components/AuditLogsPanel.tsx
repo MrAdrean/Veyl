@@ -14,6 +14,7 @@ const DECISIONS = [
   'ALLOW',
   'DENY_AUTH',
   'DENY_POLICY',
+  'DENY_DLP',
   'DENY_RATE_LIMIT',
   'DENY_APPROVAL',
   'NOT_FOUND',

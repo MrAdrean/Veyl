@@ -23,13 +23,14 @@ var (
 	validHeaderName  = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
 )
 
-// AdminHandler serves the Veyl control-plane REST API (/api/secrets, /api/agents, /api/logs, /api/stats).
+// AdminHandler serves the Veyl control-plane REST API (/api/secrets, /api/agents, /api/dlp/rules, /api/logs, /api/stats).
 type AdminHandler struct {
-	store     *db.Store
-	vault     *crypto.Vault
-	evaluator *proxy.Evaluator
-	adminKey  string
-	mux       *http.ServeMux
+	store      *db.Store
+	vault      *crypto.Vault
+	evaluator  *proxy.Evaluator
+	dlpScanner *proxy.DLPScanner
+	adminKey   string
+	mux        *http.ServeMux
 }
 
 // NewAdminHandler builds and wires all admin REST endpoints.
@@ -53,19 +54,32 @@ func NewAdminHandler(store *db.Store, vault *crypto.Vault, evaluator *proxy.Eval
 	h.mux.HandleFunc("POST /api/agents/{id}/rotate", h.handleRotateAgentToken)
 	h.mux.HandleFunc("DELETE /api/agents/{id}", h.handleDeleteAgent)
 
+	h.mux.HandleFunc("GET /api/dlp/rules", h.handleListDLPRules)
+	h.mux.HandleFunc("POST /api/dlp/rules", h.handleCreateDLPRule)
+	h.mux.HandleFunc("PUT /api/dlp/rules/{id}", h.handleUpdateDLPRule)
+	h.mux.HandleFunc("DELETE /api/dlp/rules/{id}", h.handleDeleteDLPRule)
+
 	h.mux.HandleFunc("GET /api/logs", h.handleListLogs)
 	h.mux.HandleFunc("GET /api/stats", h.handleGetStats)
 
 	return h
 }
 
+// SetDLPScanner attaches a shared proxy DLPScanner so rule edits reload immediately.
+func (h *AdminHandler) SetDLPScanner(s *proxy.DLPScanner) {
+	h.dlpScanner = s
+}
+
 func (h *AdminHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if h.adminKey != "" {
-		provided := extractAdminKey(r)
-		if !crypto.ConstantTimeEqual(provided, h.adminKey) {
-			writeJSONError(w, http.StatusUnauthorized, "unauthorized: invalid admin API key")
-			return
-		}
+	// Fail closed: never allow unauthenticated access to /api/* when VEYL_ADMIN_KEY is unset.
+	if strings.TrimSpace(h.adminKey) == "" {
+		writeJSONError(w, http.StatusServiceUnavailable, "admin API disabled: VEYL_ADMIN_KEY is not configured")
+		return
+	}
+	provided := extractAdminKey(r)
+	if !crypto.ConstantTimeEqual(provided, h.adminKey) {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized: invalid admin API key")
+		return
 	}
 	h.mux.ServeHTTP(w, r)
 }
@@ -494,6 +508,231 @@ func (h *AdminHandler) handleDeleteAgent(w http.ResponseWriter, r *http.Request)
 	}
 	if h.evaluator != nil {
 		h.evaluator.ResetAgent(id)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// --- DLP Rules DTOs & Handlers ---
+
+type createDLPRuleRequest struct {
+	Name     string `json:"name"`
+	Label    string `json:"label"`
+	RuleType string `json:"rule_type"` // "regex" or "canary"
+	Pattern  string `json:"pattern"`
+	Action   string `json:"action"` // "block" or "require_approval"
+	Enabled  *bool  `json:"enabled"`
+}
+
+type updateDLPRuleRequest struct {
+	Name     *string `json:"name"`
+	Label    *string `json:"label"`
+	RuleType *string `json:"rule_type"`
+	Pattern  *string `json:"pattern"`
+	Action   *string `json:"action"`
+	Enabled  *bool   `json:"enabled"`
+}
+
+func (h *AdminHandler) handleListDLPRules(w http.ResponseWriter, r *http.Request) {
+	rules, err := h.store.ListDLPRules(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to list DLP rules")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rules": rules})
+}
+
+func (h *AdminHandler) handleCreateDLPRule(w http.ResponseWriter, r *http.Request) {
+	var req createDLPRuleRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	name := strings.ToLower(strings.TrimSpace(req.Name))
+	if !validServiceName.MatchString(name) {
+		writeJSONError(w, http.StatusBadRequest, "invalid DLP rule name: use lowercase letters, digits, '.', '_', or '-'")
+		return
+	}
+
+	label := strings.TrimSpace(req.Label)
+	if label == "" {
+		label = name
+	}
+
+	ruleType := strings.ToLower(strings.TrimSpace(req.RuleType))
+	if ruleType == "" {
+		ruleType = "canary"
+	}
+	if ruleType != "regex" && ruleType != "canary" {
+		writeJSONError(w, http.StatusBadRequest, "rule_type must be 'regex' or 'canary'")
+		return
+	}
+
+	pattern := req.Pattern
+	if strings.TrimSpace(pattern) == "" {
+		writeJSONError(w, http.StatusBadRequest, "pattern is required")
+		return
+	}
+	if ruleType == "regex" {
+		if _, err := regexp.Compile(pattern); err != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid DLP regex: %v", err))
+			return
+		}
+	}
+
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action == "" {
+		action = proxy.PayloadActionBlock
+	}
+	if action != proxy.PayloadActionBlock && action != proxy.PayloadActionRequireApproval {
+		writeJSONError(w, http.StatusBadRequest, "action must be 'block' or 'require_approval'")
+		return
+	}
+
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+
+	id, err := crypto.GenerateID()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to generate DLP rule ID")
+		return
+	}
+
+	rule := &db.DLPRule{
+		ID:       id,
+		Name:     name,
+		Label:    label,
+		RuleType: ruleType,
+		Pattern:  pattern,
+		Action:   action,
+		Enabled:  enabled,
+		Builtin:  false,
+	}
+
+	if err := h.store.CreateDLPRule(r.Context(), rule); err != nil {
+		if errors.Is(err, db.ErrConflict) {
+			writeJSONError(w, http.StatusConflict, fmt.Sprintf("DLP rule %q already exists", name))
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "failed to create DLP rule")
+		return
+	}
+
+	if h.dlpScanner != nil {
+		_ = h.dlpScanner.Reload(r.Context())
+	}
+
+	writeJSON(w, http.StatusCreated, rule)
+}
+
+func (h *AdminHandler) handleUpdateDLPRule(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	existing, err := h.store.GetDLPRuleByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "DLP rule not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "failed to load DLP rule")
+		return
+	}
+
+	var req updateDLPRuleRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if req.Action != nil {
+		action := strings.ToLower(strings.TrimSpace(*req.Action))
+		if action != proxy.PayloadActionBlock && action != proxy.PayloadActionRequireApproval {
+			writeJSONError(w, http.StatusBadRequest, "action must be 'block' or 'require_approval'")
+			return
+		}
+		existing.Action = action
+	}
+	if req.Enabled != nil {
+		existing.Enabled = *req.Enabled
+	}
+
+	// Custom rules also allow editing name, label, rule_type, and pattern.
+	if !existing.Builtin {
+		if req.Name != nil {
+			name := strings.ToLower(strings.TrimSpace(*req.Name))
+			if !validServiceName.MatchString(name) {
+				writeJSONError(w, http.StatusBadRequest, "invalid DLP rule name")
+				return
+			}
+			existing.Name = name
+		}
+		if req.Label != nil {
+			label := strings.TrimSpace(*req.Label)
+			if label != "" {
+				existing.Label = label
+			}
+		}
+		if req.RuleType != nil {
+			rt := strings.ToLower(strings.TrimSpace(*req.RuleType))
+			if rt != "regex" && rt != "canary" {
+				writeJSONError(w, http.StatusBadRequest, "rule_type must be 'regex' or 'canary'")
+				return
+			}
+			existing.RuleType = rt
+		}
+		if req.Pattern != nil {
+			if strings.TrimSpace(*req.Pattern) == "" {
+				writeJSONError(w, http.StatusBadRequest, "pattern cannot be empty")
+				return
+			}
+			existing.Pattern = *req.Pattern
+		}
+		if existing.RuleType == "regex" {
+			if _, err := regexp.Compile(existing.Pattern); err != nil {
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid DLP regex: %v", err))
+				return
+			}
+		}
+	}
+
+	if err := h.store.UpdateDLPRule(r.Context(), existing); err != nil {
+		if errors.Is(err, db.ErrConflict) {
+			writeJSONError(w, http.StatusConflict, fmt.Sprintf("DLP rule %q already exists", existing.Name))
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "failed to update DLP rule")
+		return
+	}
+
+	if h.dlpScanner != nil {
+		_ = h.dlpScanner.Reload(r.Context())
+	}
+
+	writeJSON(w, http.StatusOK, existing)
+}
+
+func (h *AdminHandler) handleDeleteDLPRule(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	existing, err := h.store.GetDLPRuleByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "DLP rule not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "failed to load DLP rule")
+		return
+	}
+	if existing.Builtin {
+		writeJSONError(w, http.StatusBadRequest, "built-in DLP detectors cannot be deleted; disable them instead")
+		return
+	}
+	if err := h.store.DeleteDLPRule(r.Context(), id); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to delete DLP rule")
+		return
+	}
+	if h.dlpScanner != nil {
+		_ = h.dlpScanner.Reload(r.Context())
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

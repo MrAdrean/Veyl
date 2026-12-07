@@ -159,3 +159,43 @@ func TestStoreAgentsAndAuditLogs(t *testing.T) {
 		t.Fatalf("unexpected log path: %q", logs[0].Path)
 	}
 }
+
+func TestStoreDLPRulesSeedingAndMigrationIdempotency(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "migrate.db")
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+
+	ctx := context.Background()
+	rules, err := store.ListDLPRules(ctx)
+	if err != nil {
+		t.Fatalf("ListDLPRules failed: %v", err)
+	}
+	if len(rules) != len(BuiltinDLPRules()) {
+		t.Fatalf("expected %d built-in DLP rules, got %d", len(BuiltinDLPRules()), len(rules))
+	}
+
+	// Disable one built-in rule and close/reopen DB to verify edits survive migration re-run.
+	r := rules[0]
+	r.Enabled = false
+	r.Action = "require_approval"
+	if err := store.UpdateDLPRule(ctx, &r); err != nil {
+		t.Fatalf("UpdateDLPRule failed: %v", err)
+	}
+	_ = store.Close()
+
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("re-Open failed: %v", err)
+	}
+	defer reopened.Close()
+
+	got, err := reopened.GetDLPRuleByID(ctx, r.ID)
+	if err != nil {
+		t.Fatalf("GetDLPRuleByID failed: %v", err)
+	}
+	if got.Enabled || got.Action != "require_approval" {
+		t.Fatalf("re-opening DB overwrote user DLP settings: %+v", got)
+	}
+}

@@ -53,7 +53,11 @@ func main() {
 	var approver proxy.Approver
 	telegramEnabled := false
 	if cfg.TelegramBotToken != "" && cfg.TelegramChatID != "" {
-		tg, err := proxy.NewTelegramApprover(cfg.TelegramBotToken, cfg.TelegramChatID)
+		var tgOpts []proxy.TelegramOption
+		if cfg.TelegramAllowedUserID != "" {
+			tgOpts = append(tgOpts, proxy.WithAllowedUserID(cfg.TelegramAllowedUserID))
+		}
+		tg, err := proxy.NewTelegramApprover(cfg.TelegramBotToken, cfg.TelegramChatID, tgOpts...)
 		if err != nil {
 			log.Fatalf("veyl telegram approver initialization failed: %v", err)
 		}
@@ -66,8 +70,11 @@ func main() {
 	}
 
 	evaluator := proxy.NewEvaluator()
+	dlpScanner := proxy.NewDLPScanner(store)
 	proxyHandler := proxy.NewHandler(store, vault, evaluator, approver)
+	proxyHandler.SetDLPScanner(dlpScanner)
 	adminHandler := api.NewAdminHandler(store, vault, evaluator, cfg.AdminKey)
+	adminHandler.SetDLPScanner(dlpScanner)
 
 	mux := http.NewServeMux()
 	mux.Handle("/proxy/", proxyHandler)

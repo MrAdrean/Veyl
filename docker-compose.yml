@@ -7,14 +7,15 @@ services:
     container_name: veyl
     restart: unless-stopped
     ports:
-      - "${VEYL_PORT:-8080}:8080"
+      - "127.0.0.1:${VEYL_PORT:-8080}:8080"
     environment:
       VEYL_MASTER_KEY: "${VEYL_MASTER_KEY:?VEYL_MASTER_KEY is required (generate with: openssl rand -hex 32)}"
       VEYL_PORT: "8080"
       VEYL_DB_PATH: "/data/veyl.db"
-      VEYL_ADMIN_KEY: "${VEYL_ADMIN_KEY:-}"
+      VEYL_ADMIN_KEY: "${VEYL_ADMIN_KEY:?VEYL_ADMIN_KEY is required (generate with: openssl rand -hex 24)}"
       TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
       TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID:-}"
+      TELEGRAM_ALLOWED_USER_ID: "${TELEGRAM_ALLOWED_USER_ID:-}"
     volumes:
       - veyl_data:/data
     read_only: true

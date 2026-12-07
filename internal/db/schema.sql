@@ -52,3 +52,18 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs(timestamp DESC
 CREATE INDEX IF NOT EXISTS idx_audit_logs_agent_id ON audit_logs(agent_id);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_service_name ON audit_logs(service_name);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_decision ON audit_logs(decision);
+
+CREATE TABLE IF NOT EXISTS dlp_rules (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL,
+    rule_type TEXT NOT NULL DEFAULT 'regex',
+    pattern TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL DEFAULT 'block',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    builtin INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_dlp_rules_enabled ON dlp_rules(enabled);

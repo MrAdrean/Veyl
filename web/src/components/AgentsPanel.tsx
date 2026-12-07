@@ -1,7 +1,15 @@
 import { useState, type FormEvent } from 'react';
 import { Check, Copy, Pencil, Plus, Power, RotateCw, Trash2, X } from 'lucide-react';
 import { api } from '../api';
-import type { Agent, ApprovalRule, Policy, Secret } from '../types';
+import type {
+  Agent,
+  ApprovalRule,
+  PayloadOperator,
+  PayloadRule,
+  Policy,
+  RuleAction,
+  Secret,
+} from '../types';
 
 interface AgentsPanelProps {
   agents: Agent[];
@@ -11,6 +19,16 @@ interface AgentsPanelProps {
 }
 
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', '*'];
+const PAYLOAD_METHODS = ['POST', 'PUT', 'PATCH', '*'];
+const PAYLOAD_OPERATORS: PayloadOperator[] = [
+  'eq',
+  'neq',
+  'gt',
+  'lt',
+  'contains',
+  'not_ends_with',
+  'regex',
+];
 
 const DEFAULT_POLICY: Policy = {
   allowed_services: [],
@@ -19,6 +37,8 @@ const DEFAULT_POLICY: Policy = {
   rate_limit_per_minute: 60,
   rate_limit_burst: 15,
   approval_rules: [],
+  payload_rules: [],
+  preview_fields: [],
 };
 
 export function AgentsPanel({ agents, secrets, onChanged, onUnauthorized }: AgentsPanelProps) {
@@ -40,6 +60,8 @@ export function AgentsPanel({ agents, secrets, onChanged, onUnauthorized }: Agen
   const [rateLimitPerMin, setRateLimitPerMin] = useState(60);
   const [rateLimitBurst, setRateLimitBurst] = useState(15);
   const [approvalRules, setApprovalRules] = useState<ApprovalRule[]>([]);
+  const [payloadRules, setPayloadRules] = useState<PayloadRule[]>([]);
+  const [previewFieldsInput, setPreviewFieldsInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -54,6 +76,8 @@ export function AgentsPanel({ agents, secrets, onChanged, onUnauthorized }: Agen
     setRateLimitPerMin(DEFAULT_POLICY.rate_limit_per_minute);
     setRateLimitBurst(DEFAULT_POLICY.rate_limit_burst);
     setApprovalRules([]);
+    setPayloadRules([]);
+    setPreviewFieldsInput('');
     setError(null);
     setModalOpen(true);
   };
@@ -69,6 +93,8 @@ export function AgentsPanel({ agents, secrets, onChanged, onUnauthorized }: Agen
     setRateLimitPerMin(agent.policy.rate_limit_per_minute ?? 0);
     setRateLimitBurst(agent.policy.rate_limit_burst ?? 0);
     setApprovalRules(agent.policy.approval_rules ?? []);
+    setPayloadRules(agent.policy.payload_rules ?? []);
+    setPreviewFieldsInput((agent.policy.preview_fields ?? []).join(', '));
     setError(null);
     setModalOpen(true);
   };
@@ -103,6 +129,29 @@ export function AgentsPanel({ agents, secrets, onChanged, onUnauthorized }: Agen
     setApprovalRules((prev) => prev.filter((_, i) => i !== idx));
   };
 
+  const addPayloadRule = () => {
+    setPayloadRules((prev) => [
+      ...prev,
+      {
+        service: secrets[0]?.service_name ?? '*',
+        method: 'POST',
+        path_pattern: '/v1/refunds',
+        json_path: 'amount',
+        operator: 'gt',
+        value: '1000',
+        action: 'require_approval',
+      },
+    ]);
+  };
+
+  const updatePayloadRule = (idx: number, patch: Partial<PayloadRule>) => {
+    setPayloadRules((prev) => prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)));
+  };
+
+  const removePayloadRule = (idx: number) => {
+    setPayloadRules((prev) => prev.filter((_, i) => i !== idx));
+  };
+
   const buildPolicy = (): Policy => ({
     allowed_services: servicesInput
       .split(',')
@@ -122,6 +171,21 @@ export function AgentsPanel({ agents, secrets, onChanged, onUnauthorized }: Agen
         methods: r.methods.length > 0 ? r.methods : ['*'],
         ...(r.path_regex?.trim() ? { path_regex: r.path_regex.trim() } : {}),
       })),
+    payload_rules: payloadRules
+      .filter((r) => r.json_path.trim() !== '')
+      .map((r) => ({
+        service: (r.service ?? '*').trim().toLowerCase() || '*',
+        method: r.method.trim().toUpperCase() || 'POST',
+        path_pattern: r.path_pattern.trim() || '*',
+        json_path: r.json_path.trim(),
+        operator: r.operator,
+        value: r.value,
+        action: r.action,
+      })),
+    preview_fields: previewFieldsInput
+      .split(',')
+      .map((f) => f.trim())
+      .filter(Boolean),
   });
 
   const handleSubmit = async (e: FormEvent) => {
@@ -238,6 +302,7 @@ export function AgentsPanel({ agents, secrets, onChanged, onUnauthorized }: Agen
             const methods = pol.allowed_methods ?? [];
             const blocked = pol.blocked_path_regexes ?? [];
             const approvals = pol.approval_rules ?? [];
+            const payloadCount = (pol.payload_rules ?? []).length;
 
             return (
               <div
@@ -287,6 +352,9 @@ export function AgentsPanel({ agents, secrets, onChanged, onUnauthorized }: Agen
                     {approvals.length > 0 && (
                       <span className="text-amber-400/90">{approvals.length} approval</span>
                     )}
+                    {payloadCount > 0 && (
+                      <span className="text-sky-400/90">{payloadCount} payload</span>
+                    )}
                   </div>
                 </div>
 
@@ -332,7 +400,7 @@ export function AgentsPanel({ agents, secrets, onChanged, onUnauthorized }: Agen
 
       {modalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/75 p-4">
-          <div className="my-8 w-full max-w-xl rounded-lg border border-neutral-800 bg-[#111113] p-5 shadow-2xl">
+          <div className="my-8 max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-lg border border-neutral-800 bg-[#111113] p-5 shadow-2xl">
             <div className="mb-4 flex items-center justify-between">
               <h3 className="text-sm font-medium text-neutral-100">
                 {editing ? `Edit ${editing.name}` : 'New agent'}
@@ -509,6 +577,109 @@ export function AgentsPanel({ agents, secrets, onChanged, onUnauthorized }: Agen
                     </button>
                   </div>
                 ))}
+              </div>
+
+              <div className="space-y-2 border-t border-neutral-800/80 pt-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] text-neutral-400">
+                    JSON payload rules (field-level inspection)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={addPayloadRule}
+                    className="text-[11px] text-neutral-300 underline-offset-2 hover:underline"
+                  >
+                    + Add payload rule
+                  </button>
+                </div>
+                {payloadRules.map((rule, idx) => (
+                  <div
+                    key={idx}
+                    className="space-y-1.5 rounded-md border border-neutral-800/80 bg-[#0a0a0b] p-2"
+                  >
+                    <div className="grid grid-cols-12 gap-1.5">
+                      <input
+                        value={rule.service ?? '*'}
+                        onChange={(e) => updatePayloadRule(idx, { service: e.target.value })}
+                        placeholder="service (*)"
+                        className="col-span-3 rounded border border-neutral-800 bg-[#111113] px-2 py-1 font-mono text-[11px] text-neutral-100"
+                      />
+                      <select
+                        value={rule.method}
+                        onChange={(e) => updatePayloadRule(idx, { method: e.target.value })}
+                        className="col-span-3 rounded border border-neutral-800 bg-[#111113] px-2 py-1 font-mono text-[11px] text-neutral-100"
+                      >
+                        {PAYLOAD_METHODS.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        value={rule.path_pattern}
+                        onChange={(e) => updatePayloadRule(idx, { path_pattern: e.target.value })}
+                        placeholder="/v1/refunds"
+                        className="col-span-5 rounded border border-neutral-800 bg-[#111113] px-2 py-1 font-mono text-[11px] text-neutral-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => removePayloadRule(idx)}
+                        className="col-span-1 flex items-center justify-center rounded text-neutral-500 hover:text-rose-400"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-12 gap-1.5">
+                      <input
+                        value={rule.json_path}
+                        onChange={(e) => updatePayloadRule(idx, { json_path: e.target.value })}
+                        placeholder="json_path (e.g. amount)"
+                        className="col-span-4 rounded border border-neutral-800 bg-[#111113] px-2 py-1 font-mono text-[11px] text-neutral-100"
+                      />
+                      <select
+                        value={rule.operator}
+                        onChange={(e) =>
+                          updatePayloadRule(idx, { operator: e.target.value as PayloadOperator })
+                        }
+                        className="col-span-3 rounded border border-neutral-800 bg-[#111113] px-2 py-1 font-mono text-[11px] text-neutral-100"
+                      >
+                        {PAYLOAD_OPERATORS.map((op) => (
+                          <option key={op} value={op}>
+                            {op}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        value={rule.value}
+                        onChange={(e) => updatePayloadRule(idx, { value: e.target.value })}
+                        placeholder="value"
+                        className="col-span-2 rounded border border-neutral-800 bg-[#111113] px-2 py-1 font-mono text-[11px] text-neutral-100"
+                      />
+                      <select
+                        value={rule.action}
+                        onChange={(e) =>
+                          updatePayloadRule(idx, { action: e.target.value as RuleAction })
+                        }
+                        className="col-span-3 rounded border border-neutral-800 bg-[#111113] px-2 py-1 font-mono text-[11px] text-neutral-100"
+                      >
+                        <option value="block">block (403)</option>
+                        <option value="require_approval">require_approval</option>
+                      </select>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[11px] text-neutral-400">
+                  Telegram preview fields (optional, comma-separated)
+                </label>
+                <input
+                  value={previewFieldsInput}
+                  onChange={(e) => setPreviewFieldsInput(e.target.value)}
+                  placeholder="to, subject, amount, currency (auto-extracts up to 4 safe keys if blank)"
+                  className="w-full rounded-md border border-neutral-800 bg-[#0a0a0b] px-2.5 py-1.5 font-mono text-xs text-neutral-100 placeholder-neutral-600 focus:border-neutral-600 focus:outline-none"
+                />
               </div>
 
               <label className="flex items-center gap-2 text-xs text-neutral-300">

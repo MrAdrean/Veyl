@@ -16,7 +16,7 @@ func TestVaultEncryptDecryptHexKey(t *testing.T) {
 		t.Fatalf("NewVault(hexKey) failed: %v", err)
 	}
 
-	plaintext := []byte("sk-live-super-secret-stripe-key-12345")
+	plaintext := []byte("sk-TEST-stripe-fixture-12345")
 	aad := []byte("stripe")
 
 	ct, nonce, err := v.Encrypt(plaintext, aad)
@@ -50,7 +50,7 @@ func TestVaultEncryptDecryptPassphraseWithSalt(t *testing.T) {
 		t.Fatalf("NewVaultWithSalt failed: %v", err)
 	}
 
-	plaintext := []byte("sk-proj-openai-secret")
+	plaintext := []byte("sk-TEST-openai-fixture")
 	aad := []byte("openai")
 
 	ct, nonce, err := v1.Encrypt(plaintext, aad)

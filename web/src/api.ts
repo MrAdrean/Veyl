@@ -3,11 +3,14 @@ import type {
   AuditLog,
   CreateAgentInput,
   CreateAgentResponse,
+  CreateDLPRuleInput,
   CreateSecretInput,
+  DLPRule,
   RotateTokenResponse,
   Secret,
   Stats,
   UpdateAgentInput,
+  UpdateDLPRuleInput,
   UpdateSecretInput,
 } from './types';
 
@@ -128,4 +131,23 @@ export const api = {
     const res = await request<{ logs: AuditLog[] }>(`/api/logs${qs ? `?${qs}` : ''}`);
     return res.logs ?? [];
   },
+
+  listDLPRules: async (): Promise<DLPRule[]> => {
+    const res = await request<{ rules: DLPRule[] }>('/api/dlp/rules');
+    return res.rules ?? [];
+  },
+  createDLPRule: (input: CreateDLPRuleInput) =>
+    request<DLPRule>('/api/dlp/rules', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  updateDLPRule: (id: string, input: UpdateDLPRuleInput) =>
+    request<DLPRule>(`/api/dlp/rules/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
+  deleteDLPRule: (id: string) =>
+    request<void>(`/api/dlp/rules/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 };

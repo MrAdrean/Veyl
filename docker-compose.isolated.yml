@@ -1,0 +1,89 @@
+# Veyl Zero-Egress Network Isolation Example
+#
+# This topology enforces network-level containment against Indirect Prompt Injection
+# and blind data exfiltration:
+#   - `agent_internal` has `internal: true` (no default gateway / zero internet egress).
+#   - `veyl` bridges `agent_internal` and `veyl_egress`, acting as the sole chokepoint
+#     for credential injection, JSON payload inspection, outbound DLP, and Telegram HITL.
+#   - `ai-agent` is attached ONLY to `agent_internal`, so even a fully prompt-injected
+#     agent cannot bypass Veyl to exfiltrate data directly to attacker-controlled servers.
+#
+# Usage:
+#   docker compose -f docker-compose.isolated.yml up -d
+
+services:
+  veyl:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: veyl:latest
+    container_name: veyl
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${VEYL_PORT:-8080}:8080"
+    environment:
+      VEYL_MASTER_KEY: "${VEYL_MASTER_KEY:?VEYL_MASTER_KEY is required (generate with: openssl rand -hex 32)}"
+      VEYL_PORT: "8080"
+      VEYL_DB_PATH: "/data/veyl.db"
+      VEYL_ADMIN_KEY: "${VEYL_ADMIN_KEY:?VEYL_ADMIN_KEY is required (generate with: openssl rand -hex 24)}"
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID:-}"
+      TELEGRAM_ALLOWED_USER_ID: "${TELEGRAM_ALLOWED_USER_ID:-}"
+    volumes:
+      - veyl_data:/data
+    networks:
+      - agent_internal
+      - veyl_egress
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  # Example autonomous AI agent locked inside `agent_internal` (no direct internet access).
+  # Replace `image` and `command` with your own agent container (Python, Node, n8n, etc.).
+  ai-agent:
+    image: alpine:3.21
+    container_name: veyl-ai-agent
+    depends_on:
+      veyl:
+        condition: service_healthy
+    environment:
+      # Route all upstream API calls through Veyl instead of holding raw API keys.
+      VEYL_PROXY_URL: "http://veyl:8080/proxy"
+      VEYL_AGENT_TOKEN: "${VEYL_AGENT_TOKEN:-veyl_ag_replace_me}"
+    networks:
+      # Attached ONLY to the internal network: direct curl/fetch to the internet will fail.
+      - agent_internal
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - sh
+      - -c
+      - |
+        echo "Agent started in zero-egress network. Direct internet access is blocked."
+        echo "Send API requests via $${VEYL_PROXY_URL}/{service}/..."
+        sleep infinity
+
+networks:
+  agent_internal:
+    driver: bridge
+    internal: true
+  veyl_egress:
+    driver: bridge
+
+volumes:
+  veyl_data:
